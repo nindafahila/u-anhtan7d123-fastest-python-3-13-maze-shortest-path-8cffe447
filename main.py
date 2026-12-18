@@ -1,288 +1,174 @@
-"""Fastest maze shortest-path solver.
+"""Maze shortest paths: bidirectional BFS, bitset BFS when wide.
 
-Hybrid strategy, chosen per maze from measured costs:
+A test file holds several mazes separated by one empty line; the
+answer is one shortest-path length (or -1) per maze.
 
-* Bidirectional breadth-first search over a padded byte grid, always
-  expanding the smaller frontier.  This is the safe default: it visits
-  each open cell at most once, so corridors, perfect mazes and enclosed
-  exits (where one frontier dies quickly) are all handled in time
-  proportional to the number of cells actually reached.
-* Bitset breadth-first search over Python integers (one bit per cell,
-  the newline at each row end acting as the extra wall column).  Each
-  level widens the whole frontier with a handful of big-integer shifts,
-  so it wins when the frontier is wide and the path is short compared
-  with the grid (open grids, sparse random walls, lattices), and loses
-  badly when the path is long (serpentines, perfect mazes).
+Two engines, chosen per maze by the shape of the search itself:
 
-The search starts bidirectional.  When both frontiers have grown wide,
-the remaining cost of each method is estimated from the grid size, the
-open-cell count, the visited count and a Manhattan lower bound on the
-remaining path; the bitset search (restarted from S, which is cheap
-because the switch happens early) is used only when it is predicted to
-be clearly cheaper and the path is not already proving to be much
-longer than the Manhattan distance.  The bitset search also runs under
-a level budget derived from the estimated bidirectional cost: if the
-budget is exhausted the bidirectional search is run instead, so a maze
-that turns into a long corridor after an open start can never make the
-bitset search run away.
+* Bidirectional breadth-first search over a padded bytearray grid,
+  always expanding the smaller frontier.  This is the safe default:
+  corridors, perfect mazes and walled-off exits all keep one frontier
+  tiny, so almost no cell is ever touched twice.
+* Bitset BFS: the whole grid becomes one Python int (one bit per
+  cell, the newline kept as a wall column so left/right shifts can
+  never wrap into the next row) and one BFS level is four bigint
+  shifts.  This wins when the frontier is wide and the path is short
+  relative to the grid — open rooms, lattices, sparse random walls —
+  and loses badly on long corridors, where it pays a full-width
+  shift per step of path.
+
+The bidirectional search therefore runs first; if a frontier grows
+past a few thousand cells while the depth so far is still well under
+the Manhattan distance, the maze is restarted with the bitset engine.
+Trivial shapes never search at all: no walls means the Manhattan
+distance, and a single row or column is one scan for a wall between
+S and E.
 """
 
 import os
 import sys
 
-# Bytes '.' (46), 'S' (83) and 'E' (69) become '1'; everything else '0'.
-_TO_BITS = bytes(49 if i in (46, 83, 69) else 48 for i in range(256))
+WALL = 35  # '#'
+START = 83  # 'S'
+EXIT = 69  # 'E'
+
+# Byte translation for bitset packing: open cells -> '1', walls and
+# newlines -> '0', so int(text, 2) builds the open-cell bitmask in C.
+_TO_BITS = bytes(
+    48 if byte in (WALL, 10) else 49 for byte in range(256)
+)
 
 
-def _bitset(block, stride, s, e, budget):
-    """Bitset BFS from S.  Returns the distance, -1, or None if the
-    level budget is exhausted before the search finishes."""
-    total = len(block)
-    remaining = int(block.translate(_TO_BITS), 2)
-    frontier = 1 << (total - 1 - s)
-    target = 1 << (total - 1 - e)
-    remaining ^= frontier
-    dist = 0
+def bitset_distance(rows, width, start, goal):
+    """BFS where the frontier is one bigint; rows keep their newlines."""
+    stride = width + 1
+    text = b"\n".join(rows).translate(_TO_BITS)
+    open_cells = int(text, 2)
+    total = len(text)
+    goal_bit = 1 << (total - 1 - goal)
+    frontier = 1 << (total - 1 - start)
+    seen = frontier
+    distance = 0
     while frontier:
-        dist += 1
+        distance += 1
         frontier = (
             (frontier << 1)
             | (frontier >> 1)
             | (frontier << stride)
             | (frontier >> stride)
-        ) & remaining
-        if frontier & target:
-            return dist
-        if dist == budget:
-            return None
-        remaining ^= frontier
+        ) & open_cells & ~seen
+        if frontier & goal_bit:
+            return distance
+        seen |= frontier
     return -1
 
 
-def _bidirectional(block, stride, s, e, info):
-    """Bidirectional BFS over a padded grid.
+def bidirectional_distance(grid, width, start, goal, switch_at):
+    """Expand the smaller frontier; return None to request bitset.
 
-    ``info`` is None to run to completion, or a tuple
-    (cells, open_cells, manhattan, s_row, s_col, e_row, e_col) enabling
-    the early switch to the bitset search; in that case the return
-    value may be None, meaning "switch to bitset".
+    ``grid`` is a bytearray with a wall border (stride width+2), so
+    neighbour offsets need no edge checks.  Marks: 1 = reached from
+    S, 2 = reached from E; ``depth`` records each cell's distance
+    from its own side so a meeting can be priced exactly.
     """
-    grid = bytearray(b"#" * stride)
-    grid += block
-    grid += b"#" * (stride + 1)
-    start = s + stride
-    goal = e + stride
+    stride = width + 2
+    depth = [0] * len(grid)
     grid[start] = 1
     grid[goal] = 2
     front_a = [start]
     front_b = [goal]
-    size_a = 1
-    size_b = 1
-    dist_a = 0
-    dist_b = 0
-    visited = 2
-    threshold = 32 if info is not None else 1 << 30
-    convert_at = 10000
-    while size_a and size_b:
-        if size_a <= size_b:
+    dist_a = dist_b = 0
+    manhattan = abs(start // stride - goal // stride) + abs(
+        start % stride - goal % stride
+    )
+    while front_a and front_b:
+        if len(front_a) <= len(front_b):
+            front, mark, other, dist = front_a, 1, 2, dist_a
             dist_a += 1
-            nxt = []
-            append = nxt.append
-            for p in front_a:
-                q = p - 1
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 1
-                    append(q)
-                elif c == 2:
-                    return dist_a + dist_b
-                q = p + 1
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 1
-                    append(q)
-                elif c == 2:
-                    return dist_a + dist_b
-                q = p - stride
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 1
-                    append(q)
-                elif c == 2:
-                    return dist_a + dist_b
-                q = p + stride
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 1
-                    append(q)
-                elif c == 2:
-                    return dist_a + dist_b
-            size_a = len(nxt)
-            visited += size_a
-            front_a = nxt
-            if size_a >= threshold:
-                if _should_switch(info, stride, front_a, front_b,
-                                  size_a, size_b, dist_a, dist_b, visited):
-                    return None
-                threshold *= 2
-            if visited > convert_at:
-                # A list of small ints indexes a little faster than a
-                # bytearray; converting is only worth it once many
-                # cells remain to be visited.
-                grid = list(grid)
-                convert_at = 1 << 62
         else:
+            front, mark, other, dist = front_b, 2, 1, dist_b
             dist_b += 1
-            nxt = []
-            append = nxt.append
-            for p in front_b:
-                q = p - 1
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 2
-                    append(q)
-                elif c == 1:
-                    return dist_a + dist_b
-                q = p + 1
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 2
-                    append(q)
-                elif c == 1:
-                    return dist_a + dist_b
-                q = p - stride
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 2
-                    append(q)
-                elif c == 1:
-                    return dist_a + dist_b
-                q = p + stride
-                c = grid[q]
-                if c > 35:
-                    grid[q] = 2
-                    append(q)
-                elif c == 1:
-                    return dist_a + dist_b
-            size_b = len(nxt)
-            visited += size_b
+        if len(front) > switch_at and dist_a + dist_b < manhattan:
+            return None  # wide and shallow: bitset territory
+        nxt = []
+        append = nxt.append
+        nd = dist + 1
+        for cell in front:
+            for nb in (cell - stride, cell + stride, cell - 1, cell + 1):
+                state = grid[nb]
+                if state == other:
+                    return nd + depth[nb]
+                if state == 46:  # '.' — open and unreached ('#' is 35)
+                    grid[nb] = mark
+                    depth[nb] = nd
+                    append(nb)
+        if mark == 1:
+            front_a = nxt
+        else:
             front_b = nxt
-            if size_b >= threshold:
-                if _should_switch(info, stride, front_a, front_b,
-                                  size_a, size_b, dist_a, dist_b, visited):
-                    return None
-                threshold *= 2
-            if visited > convert_at:
-                grid = list(grid)
-                convert_at = 1 << 62
     return -1
 
 
-def _should_switch(info, stride, front_a, front_b, size_a, size_b,
-                   dist_a, dist_b, visited):
-    cells, open_cells, manhattan, s_row, s_col, e_row, e_col = info
-    # Both frontiers must be wide: a narrow frontier on one side means
-    # that side is in a corridor or a small enclosed region, which the
-    # bidirectional search finishes cheaply on its own.
-    if min(size_a, size_b) * 2 < max(size_a, size_b):
-        return False
-    # Manhattan lower bound on the whole path, from each frontier.
-    rem_a = min(
-        abs(p // stride - 1 - e_row) + abs(p % stride - e_col)
-        for p in front_a
-    )
-    rem_b = min(
-        abs(p // stride - 1 - s_row) + abs(p % stride - s_col)
-        for p in front_b
-    )
-    lower = max(manhattan, dist_a + rem_a, dist_b + rem_b)
-    # A path already proving much longer than the Manhattan distance is
-    # corridor-like; the bitset search pays per level, so stay put.
-    if lower * 4 > manhattan * 5:
-        return False
-    # Estimated costs in microseconds, from local measurements:
-    # one bitset level costs about 0.5 + cells * 0.000155, and the
-    # bidirectional search about 0.29 per cell it still has to visit.
-    level_cost = 0.5 + cells * 0.000155
-    bitset_cost = lower * level_cost
-    byte_cost = (open_cells - visited) * 0.29
-    return bitset_cost < byte_cost * 0.75
-
-
-def solve(block):
-    """Shortest S-to-E path length in one maze (rows joined by '\\n',
-    no trailing newline), or -1 when E cannot be reached."""
-    newline = block.find(10)
-    cols = newline if newline != -1 else len(block)
-    stride = cols + 1
-    rows = (len(block) + 1) // stride
-    s = block.find(83)
-    e = block.find(69)
-    s_row, s_col = divmod(s, stride)
-    e_row, e_col = divmod(e, stride)
-    manhattan = abs(s_row - e_row) + abs(s_col - e_col)
+def solve_maze(rows):
+    height = len(rows)
+    width = len(rows[0])
+    flat = b"".join(rows)
+    start = flat.index(START)
+    goal = flat.index(EXIT)
+    sr, sc = divmod(start, width)
+    gr, gc = divmod(goal, width)
+    manhattan = abs(sr - gr) + abs(sc - gc)
     if manhattan == 1:
         return 1
-    if rows == 1 or cols == 1:
-        lo, hi = (s, e) if s < e else (e, s)
-        return -1 if block.find(35, lo, hi) != -1 else manhattan
-    if block.find(35) == -1:
+    if flat.find(WALL) == -1:
         return manhattan
-    cells = rows * cols
-    # Estimate the open-cell count from a strided sample: counting every
-    # wall in a large maze costs about as much as visiting thousands of
-    # cells, and the estimate only feeds the cost heuristics below.
-    step = len(block) // 4096 or 1
-    sample = block[::step]
-    wall_share = sample.count(35) * stride / (len(sample) * cols)
-    open_cells = int(cells * (1.0 - wall_share) * 1.05) + 10
-    if open_cells > cells:
-        open_cells = cells
-    level_cost = 0.5 + cells * 0.000155
-    # Level budget for any bitset run: a little more than the estimated
-    # cost of the whole bidirectional search, so the fallback below
-    # bounds the total work even on a maze that changes character.
-    budget = int(open_cells * 0.34 / level_cost) + 1
-    if cells <= 2000 and wall_share < 0.4:
-        # Tiny, fairly open maze: packing the bitset is nearly free and
-        # its levels are cheap, while the per-cell loop is not.
-        if manhattan * level_cost < open_cells * 0.16:
-            answer = _bitset(block, stride, s, e, budget)
-            if answer is not None:
-                return answer
-            return _bidirectional(block, stride, s, e, None)
-    info = (cells, open_cells, manhattan, s_row, s_col, e_row, e_col)
-    answer = _bidirectional(block, stride, s, e, info)
+    if height == 1 or width == 1:
+        lo, hi = (start, goal) if start < goal else (goal, start)
+        return -1 if flat.find(WALL, lo, hi) != -1 else hi - lo
+    # Pad with a wall border so neighbour arithmetic is branch-free.
+    stride = width + 2
+    grid = bytearray(b"#" * (stride * (height + 2)))
+    for r, row in enumerate(rows):
+        base = (r + 1) * stride + 1
+        grid[base:base + width] = row
+    padded_start = (sr + 1) * stride + sc + 1
+    padded_goal = (gr + 1) * stride + gc + 1
+    cells = height * width
+    switch_at = 4096 if cells > 60000 else 1 << 30
+    answer = bidirectional_distance(
+        grid, width, padded_start, padded_goal, switch_at
+    )
     if answer is not None:
         return answer
-    answer = _bitset(block, stride, s, e, budget)
-    if answer is not None:
-        return answer
-    return _bidirectional(block, stride, s, e, None)
+    return bitset_distance(
+        rows, width, sr * (width + 1) + sc, gr * (width + 1) + gc
+    )
 
 
-def main(argv):
-    if len(argv) > 2:
-        in_path, out_path = argv[1], argv[2]
+def run(data):
+    if not data.strip():
+        return b""
+    mazes = data.strip(b"\n").split(b"\n\n")
+    answers = [str(solve_maze(maze.split(b"\n"))) for maze in mazes]
+    return ("\n".join(answers) + "\n").encode()
+
+
+def main():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    names = []
+    if os.path.isdir(in_dir):
+        names = [name for name in os.listdir(in_dir) if name.endswith(".in")]
+    if names:
+        os.makedirs(out_dir, exist_ok=True)
+        for name in names:
+            with open(os.path.join(in_dir, name), "rb") as fh:
+                answer = run(fh.read())
+            with open(os.path.join(out_dir, name[:-3] + ".out"), "wb") as fh:
+                fh.write(answer)
     else:
-        in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-        name = os.listdir(in_dir)[0]
-        in_path = in_dir + "/" + name
-        out_path = out_dir + "/" + (name[:-3] + ".out"
-                                    if name.endswith(".in")
-                                    else name + ".out")
-    with open(in_path, "rb") as handle:
-        data = handle.read()
-    answers = []
-    for block in data.split(b"\n\n"):
-        if block.endswith(b"\n"):
-            block = block[:-1]
-        if block:
-            answers.append(str(solve(block)))
-    with open(out_path, "wb") as handle:
-        handle.write(("\n".join(answers) + "\n").encode())
+        sys.stdout.buffer.write(run(sys.stdin.buffer.read()))
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    main()
